@@ -67,6 +67,7 @@ class TestGraspFromCachedCloud:
         assert "min" in result["bounding_box"]
         assert "max" in result["bounding_box"]
         assert "size" in result["bounding_box"]
+        assert set(result["middle_xy"]) == {"x", "y"}
 
     async def test_grasp_z_includes_gripper_finger_offset(
         self,

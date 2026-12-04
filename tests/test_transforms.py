@@ -22,6 +22,7 @@ from perception_mcp.utils.transforms import (
     _PCA_ASPECT_RATIO_MIN,
     _grasp_xy,
     _grasp_z,
+    _seen_middle_xy,
     _principal_axis_angle_xy,
     _quat_multiply,
     _quat_to_rotation_matrix,
@@ -403,6 +404,42 @@ class TestGraspXY:
         x, _, method = _grasp_xy(np.load(DATA / f"{name}.npy"), LOOK_FORWARD_CAMERA_XY)
         assert method == "near_face"
         assert x == pytest.approx(x_real, abs=0.005)
+
+
+def _open_container(x0: float, depth: float, width: float, height: float) -> np.ndarray:
+    """An open container seen from the front and above: thin front rim, part of the floor, dense back wall."""
+    rng = np.random.default_rng(0)
+
+    def patch(n, x, y, z):
+        return np.stack([rng.uniform(*x, n), rng.uniform(*y, n), rng.uniform(*z, n)], axis=1)
+
+    x1, w = x0 + depth, width / 2
+    return np.vstack([
+        patch(60, (x0, x0 + 0.01), (-w, w), (height, height)),            # front rim
+        patch(400, (x0 + depth / 3, x1), (-w, w), (0.0, 0.005)),           # floor, the front part hidden
+        patch(900, (x1 - 0.01, x1), (-w, w), (0.0, height)),               # back inner wall
+        patch(200, (x0, x1), (-w, -w + 0.01), (0.0, height)),              # side walls
+        patch(200, (x0, x1), (w - 0.01, w), (0.0, height)),
+    ])
+
+
+class TestSeenMiddleXY:
+    """Tests for ``_seen_middle_xy`` (where to drop into an open container)."""
+
+    def test_wide_shallow_container_middle(self) -> None:
+        cloud = _open_container(0.80, depth=0.15, width=0.30, height=0.20)
+        x, y = _seen_middle_xy(cloud)
+        assert x == pytest.approx(0.875, abs=0.01)
+        assert y == pytest.approx(0.0, abs=0.01)
+        # The grasp point assumes depth = width: 26 Nov the drop sat ~5 cm too far back.
+        gx, _, _ = _grasp_xy(cloud, (0.3, 0.0))
+        assert gx - x > 0.05
+
+    def test_stray_points_behind_do_not_move_it(self) -> None:
+        cloud = _open_container(0.80, depth=0.15, width=0.30, height=0.20)
+        stray = np.array([[1.30, 0.0, 0.1]] * 10)  # under 1 %
+        x, _ = _seen_middle_xy(np.vstack([cloud, stray]))
+        assert x == pytest.approx(0.875, abs=0.01)
 
 
 def _column(height: float, n: int = 400) -> np.ndarray:

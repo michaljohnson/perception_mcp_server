@@ -15,6 +15,7 @@ from perception_mcp.utils.transforms import (
     TOP_DOWN_ORIENTATION,
     _PCA_ASPECT_RATIO_MIN,
     _grasp_xy,
+    _seen_middle_xy,
     _MAX_RANGE_M,
     _MIN_KEPT_POINTS,
     _grasp_z,
@@ -219,6 +220,7 @@ def register_grasping_tools(
                 points_base, (translation["x"], translation["y"])
             )
             grasp_z, pre_grasp_z, grasp_z_method = _grasp_z(points_base)
+            middle_x, middle_y = _seen_middle_xy(points_base)
             grasp_pose = {
                 "frame_id": "base_footprint",
                 "position": {
@@ -243,6 +245,8 @@ def register_grasping_tools(
                 "bounding_box": bounding_box,
                 "bbox_base_frame": bbox_base,
                 "top_z": top_z,
+                # Where to drop INTO an open container (its back inner wall is seen from above).
+                "middle_xy": {"x": round(middle_x, 4), "y": round(middle_y, 4)},
                 "num_points": len(points),
                 "num_points_dropped": dropped,
                 "camera_frame_id": frame_id,

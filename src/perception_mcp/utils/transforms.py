@@ -220,6 +220,18 @@ def _grasp_xy(points_base: np.ndarray, camera_xy: tuple[float, float]) -> tuple[
     return float(centre[0]), float(centre[1]), "near_face"
 
 
+def _seen_middle_xy(points_base: np.ndarray) -> tuple[float, float]:
+    """Middle of the seen points in the xy plane (1st-99th percentile, so single stray points do not count).
+
+    For an open container seen from above: the camera sees the front rim, the floor and the back inner
+    wall, so the extent of the points is the whole container. ``_grasp_xy`` assumes depth = width and
+    puts the middle of a wide, shallow container too far back. The 1st percentile, not the 5th: the
+    front rim is a thin strip with few points.
+    """
+    lo, hi = np.percentile(points_base[:, :2], [1, 99], axis=0)
+    return float(lo[0] + hi[0]) / 2, float(lo[1] + hi[1]) / 2
+
+
 # How far an object may stick up above the finger pads without touching the
 # gripper's palm (measured: more than 6 cm, kept with a margin).
 _MAX_ABOVE_PADS_M = 0.05
