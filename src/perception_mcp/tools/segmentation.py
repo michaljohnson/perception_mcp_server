@@ -30,7 +30,9 @@ import uuid
 import websocket
 from fastmcp import Context, FastMCP
 
-from perception_mcp.utils.transforms import _tf_lookup
+import numpy as np
+
+from perception_mcp.utils.transforms import _tf_lookup, _transform_points
 from perception_mcp.utils.websocket import WebSocketManager
 
 
@@ -44,6 +46,33 @@ def register_segmentation_tools(
     last_cloud_stamp: dict = {}
     # Longest wait for the operator's choice; the cloud listener waits this much longer too
     ask_budget_s = 180.0
+    # The operator's last choice per prompt, as a point in odom: later segmentations take the candidate
+    # nearest to it instead of asking again (the robot keeps segmenting while it approaches).
+    chosen: dict = {}
+    remember_s, same_object_m = 600.0, 0.4
+
+    def _in_odom(cands: list) -> list:
+        """Each candidate's centre in odom, or None (no 3D point from the node, or no TF)."""
+        out = []
+        for c in cands:
+            try:
+                t, r = _tf_lookup(ws_manager, c["frame"], "odom", timeout=3.0)
+                out.append(_transform_points(np.array([c["xyz"]], dtype=float), t, r)[0])
+            except Exception:
+                out.append(None)
+        return out
+
+    def _remembered(prompt: str, points: list):
+        """(index, distance) of the candidate at the operator's earlier choice, or None."""
+        last = chosen.get(prompt.strip().lower())
+        if last is None or time.time() - last["t"] > remember_s:
+            return None
+        near = sorted((float(np.linalg.norm(p - last["odom"])), i) for i, p in enumerate(points) if p is not None)
+        near = [x for x in near if x[0] <= same_object_m]
+        if len(near) != 1:  # none near it, or two: ask rather than guess
+            return None
+        d, i = near[0]
+        return i, d
 
     def _label(c: dict) -> str:
         return f"{c['side']}, {c['distance_m']} m away" if c.get("distance_m") is not None else c["side"]
@@ -300,7 +329,14 @@ def register_segmentation_tools(
                 status = next_status(False)
                 if status.startswith("MULTIPLE "):
                     cands = json.loads(status.split(" ", 1)[1])
-                    index, how = ask(cands)
+                    points = _in_odom(cands)
+                    again = _remembered(prompt, points)
+                    if again:
+                        index, how = again[0], f"same object as the operator's earlier choice ({again[1]:.2f} m from it), not asked again"
+                    else:
+                        index, how = ask(cands)
+                    if points[index] is not None and (again or how == "chosen by the operator"):
+                        chosen[prompt.strip().lower()] = {"odom": points[index], "t": time.time()}
                     choice = {"candidates": [_label(c) for c in cands], "chosen": _label(cands[index]), "how": how}
                     ws_manager._ensure_connected().send(json.dumps({
                         "op": "publish", "topic": choice_topic, "type": "std_msgs/msg/Int32", "msg": {"data": index},

@@ -320,3 +320,67 @@ class TestSeveralCandidates:
         result, asked, choices = await self._run(ws_manager, monkeypatch, None)
         assert asked == [] and choices == [0]
         assert result["status"] == "SUCCESS" and "took the best hit" in result["choice"]["how"]
+
+
+class TestRememberedChoice:
+    """While approaching, the robot segments again and again: the operator's choice is reused, not asked again."""
+
+    LEFT = {"side": "left", "distance_m": 1.4, "score": 0.9, "xyz": [-0.5, 0.0, 1.4], "frame": "front_optical"}
+    RIGHT = {"side": "right", "distance_m": 2.1, "score": 0.8, "xyz": [0.6, 0.0, 2.1], "frame": "front_optical"}
+
+    async def _segment(self, client, monkeypatch, ws_manager, cands):
+        bridge = FakeBridge(
+            latched={},
+            run={
+                "/front" + STATUS: [{"data": "SEGMENTING"}, {"data": "MULTIPLE " + json.dumps(cands)}, {"data": "SUCCESS"}],
+                "/front" + CLOUD: [_cloud(len(cands) * 10 + int(cands[0]["xyz"][0] * 10), 2.0)],
+            },
+        )
+        sent = []
+        socket = bridge.socket()
+        real_send = socket.send
+        socket.send = lambda raw: (sent.append(json.loads(raw)), real_send(raw))
+        monkeypatch.setattr(websocket, "create_connection", bridge.socket)
+        ws_manager._ensure_connected.return_value = socket
+        result = await client.call_tool("segment_objects", {"prompt": "brown box", "camera": "front", "timeout": 3.0})
+        raw = result.content[0].text if result.content else result.data
+        return (json.loads(raw) if isinstance(raw, str) else raw), [
+            m["msg"]["data"] for m in sent if m.get("topic") == "/front/segment_choice"]
+
+    async def _session(self, ws_manager, answers):
+        asked = []
+
+        async def handler(message, response_type, params, context):
+            asked.append(message)
+            return answers.pop(0)
+
+        mcp = FastMCP("test-segmentation")
+        register_segmentation_tools(mcp, ws_manager, {})
+        return Client(mcp, mode="legacy", elicitation_handler=handler), asked
+
+    async def test_second_segmentation_takes_the_same_object_without_asking(self, ws_manager, monkeypatch) -> None:
+        client, asked = await self._session(ws_manager, [{"value": "1"}])
+        async with client:
+            first, c1 = await self._segment(client, monkeypatch, ws_manager, [self.LEFT, self.RIGHT])
+            # Robot moved: the same two boxes, now in the other order and a little shifted
+            right2 = {**self.RIGHT, "xyz": [0.55, 0.0, 1.9], "score": 0.95}
+            second, c2 = await self._segment(client, monkeypatch, ws_manager, [right2, self.LEFT])
+        assert len(asked) == 1 and c1 == [1] and c2 == [0]
+        assert first["choice"]["how"] == "chosen by the operator"
+        assert "not asked again" in second["choice"]["how"]
+
+    async def test_other_object_far_from_the_choice_is_asked_again(self, ws_manager, monkeypatch) -> None:
+        client, asked = await self._session(ws_manager, [{"value": "1"}, {"value": "0"}])
+        async with client:
+            await self._segment(client, monkeypatch, ws_manager, [self.LEFT, self.RIGHT])
+            far = [{**self.LEFT, "xyz": [-2.0, 0.0, 3.0]}, {**self.RIGHT, "xyz": [2.0, 0.0, 3.5]}]
+            second, _ = await self._segment(client, monkeypatch, ws_manager, far)
+        assert len(asked) == 2 and second["choice"]["how"] == "chosen by the operator"
+
+    async def test_two_candidates_near_the_choice_are_asked_again(self, ws_manager, monkeypatch) -> None:
+        client, asked = await self._session(ws_manager, [{"value": "1"}, {"value": "0"}])
+        async with client:
+            await self._segment(client, monkeypatch, ws_manager, [self.LEFT, self.RIGHT])
+            both_near = [{**self.RIGHT, "xyz": [0.45, 0.0, 2.1]}, {**self.RIGHT, "xyz": [0.75, 0.0, 2.1]}]
+            await self._segment(client, monkeypatch, ws_manager, both_near)
+        assert len(asked) == 2
