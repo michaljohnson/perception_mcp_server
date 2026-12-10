@@ -12,17 +12,27 @@ re-subscribing (avoids QoS / timing issues with rosbridge).
 
 Requires: a segmentation ROS node running for each camera you want to
 query (arm + front, if both).
+
+Several distinct objects for one prompt: the node answers "MULTIPLE <json>"
+and waits for an index on /segment_choice. This tool asks the operator
+through MCP elicitation which one is meant; without an answer it takes the
+best hit and says so in its result. ctx.elicit needs a handshake-era MCP
+connection (protocol <= 2025-11-25, as the REBOUND client opens); on a
+2026-07-28 connection asking fails and the best hit is taken.
 """
 
+import asyncio
 import json
 import time
 import threading
 import uuid
 
 import websocket
-from fastmcp import FastMCP
+from fastmcp import Context, FastMCP
 
-from perception_mcp.utils.transforms import _tf_lookup
+import numpy as np
+
+from perception_mcp.utils.transforms import _tf_lookup, _transform_points
 from perception_mcp.utils.websocket import WebSocketManager
 
 
@@ -34,6 +44,52 @@ def register_segmentation_tools(
     """Register LangSAM segmentation tools (via ROS node)."""
     # Stamp of the last cloud this server accepted, per cloud topic
     last_cloud_stamp: dict = {}
+    # Longest wait for the operator's choice; the cloud listener waits this much longer too
+    ask_budget_s = 180.0
+    # The operator's last choice per prompt, as a point in odom: later segmentations take the candidate
+    # nearest to it instead of asking again (the robot keeps segmenting while it approaches).
+    chosen: dict = {}
+    remember_s, same_object_m = 600.0, 0.4
+
+    def _in_odom(cands: list) -> list:
+        """Each candidate's centre in odom, or None (no 3D point from the node, or no TF)."""
+        out = []
+        for c in cands:
+            try:
+                t, r = _tf_lookup(ws_manager, c["frame"], "odom", timeout=3.0)
+                out.append(_transform_points(np.array([c["xyz"]], dtype=float), t, r)[0])
+            except Exception:
+                out.append(None)
+        return out
+
+    def _remembered(prompt: str, points: list):
+        """(index, distance) of the candidate at the operator's earlier choice, or None."""
+        last = chosen.get(prompt.strip().lower())
+        if last is None or time.time() - last["t"] > remember_s:
+            return None
+        near = sorted((float(np.linalg.norm(p - last["odom"])), i) for i, p in enumerate(points) if p is not None)
+        near = [x for x in near if x[0] <= same_object_m]
+        if len(near) != 1:  # none near it, or two: ask rather than guess
+            return None
+        d, i = near[0]
+        return i, d
+
+    def _label(c: dict) -> str:
+        return f"{c['side']}, {c['distance_m']} m away" if c.get("distance_m") is not None else c["side"]
+
+    async def _ask(ctx: Context, prompt: str, camera: str, cands: list) -> tuple:
+        """(index, how): the operator's choice, else 0 (the best hit)."""
+        options = {str(i): {"title": _label(c)} for i, c in enumerate(cands)}
+        try:
+            r = await ctx.elicit(
+                f"The {camera} camera sees {len(cands)} × '{prompt}'. Which one do you mean?",
+                response_type=options,
+            )
+        except Exception as e:  # client without elicitation
+            return 0, f"could not ask ({type(e).__name__}): took the best hit"
+        if r.action == "accept" and str(r.data) in options:
+            return int(r.data), "chosen by the operator"
+        return 0, f"operator did not choose ({r.action}): took the best hit"
 
     @mcp.tool(
         description=(
@@ -59,7 +115,8 @@ def register_segmentation_tools(
             "- segment_objects(prompt='bottle')  # defaults to arm\n"
         ),
     )
-    def segment_objects(
+    async def segment_objects(
+        ctx: Context,
         prompt: str,
         camera: str = "arm",
         timeout: float = 30.0,
@@ -76,6 +133,14 @@ def register_segmentation_tools(
         Returns:
             dict with segmentation status and cached point cloud info.
         """
+        loop = asyncio.get_running_loop()
+
+        def ask(cands: list) -> tuple:
+            return asyncio.run_coroutine_threadsafe(_ask(ctx, prompt, camera, cands), loop).result()
+
+        return await asyncio.to_thread(_segment, prompt, camera, timeout, ask)
+
+    def _segment(prompt: str, camera: str, timeout: float, ask) -> dict:
         # A failed run must not leave the previous result for the grasp and
         # place tools.
         segmentation_cache.clear()
@@ -96,6 +161,8 @@ def register_segmentation_tools(
         status_topic = f"{topic_prefix}/segmentation_status"
         pointcloud_topic = f"{topic_prefix}/segmented_pointcloud"
         mask_topic = f"{topic_prefix}/segmentation_mask"
+        choice_topic = f"{topic_prefix}/segment_choice"
+        choice: dict = {}
         # Start listening for the pointcloud BEFORE triggering segmentation,
         # using a dedicated websocket connection to avoid conflicts with the
         # main ws_manager connection (which will be used for status polling).
@@ -154,8 +221,9 @@ def register_segmentation_tools(
                 # Signal main thread it can publish the prompt now.
                 ready_event.set()
 
-                # Phase 2 — wait for the fresh pointcloud (stamp != stale).
-                pc_ws.settimeout(timeout)
+                # Phase 2 — wait for the fresh pointcloud (stamp != stale);
+                # with several candidates it comes only after the choice.
+                pc_ws.settimeout(timeout + ask_budget_s)
                 while True:
                     raw = pc_ws.recv()
                     data = json.loads(raw)
@@ -241,11 +309,9 @@ def register_segmentation_tools(
             except Exception as e:
                 return {"error": f"Failed to publish prompt: {str(e)}"}
 
-            deadline = time.monotonic() + timeout
-            seen_segmenting = False
-            status = None
-            try:
-                while status is None:
+            def next_status(seen_segmenting: bool, skip: str = "") -> str:
+                deadline = time.monotonic() + timeout
+                while True:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError("Timed out waiting for segmentation result")
@@ -256,8 +322,26 @@ def register_segmentation_tools(
                     value = data.get("msg", {}).get("data", "UNKNOWN")
                     if value == "SEGMENTING":
                         seen_segmenting = True
-                    elif seen_segmenting or value == "ERROR: No image":
-                        status = value
+                    elif (seen_segmenting or value == "ERROR: No image") and not (skip and value.startswith(skip)):
+                        return value
+
+            try:
+                status = next_status(False)
+                if status.startswith("MULTIPLE "):
+                    cands = json.loads(status.split(" ", 1)[1])
+                    points = _in_odom(cands)
+                    again = _remembered(prompt, points)
+                    if again:
+                        index, how = again[0], f"same object as the operator's earlier choice ({again[1]:.2f} m from it), not asked again"
+                    else:
+                        index, how = ask(cands)
+                    if points[index] is not None and (again or how == "chosen by the operator"):
+                        chosen[prompt.strip().lower()] = {"odom": points[index], "t": time.time()}
+                    choice = {"candidates": [_label(c) for c in cands], "chosen": _label(cands[index]), "how": how}
+                    ws_manager._ensure_connected().send(json.dumps({
+                        "op": "publish", "topic": choice_topic, "type": "std_msgs/msg/Int32", "msg": {"data": index},
+                    }))
+                    status = next_status(True, skip="MULTIPLE")
             except (TimeoutError, websocket.WebSocketTimeoutException):
                 return {
                     "error": (
@@ -308,7 +392,7 @@ def register_segmentation_tools(
                 pass  # grasping tool will fall back to a fresh lookup
             pc_info = f" Point cloud cached ({len(points)} points)."
 
-            return {
+            out = {
                 "status": "SUCCESS",
                 "prompt": prompt,
                 "camera": camera,
@@ -321,6 +405,13 @@ def register_segmentation_tools(
                     f"{pc_info}"
                 ),
             }
+            if choice:
+                out["choice"] = choice
+                out["description"] += (
+                    f" {len(choice['candidates'])} matching objects ({'; '.join(choice['candidates'])}):"
+                    f" segmented the {choice['chosen']} one, {choice['how']}."
+                )
+            return out
         elif status == "NO_OBJECTS_FOUND":
             return {
                 "status": "NO_OBJECTS_FOUND",
